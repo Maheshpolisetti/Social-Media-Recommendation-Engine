@@ -15,8 +15,40 @@ import pandas as pd
 from recsys.config import KUAIREC_DIR, WATCH_RATIO_POSITIVE_THRESHOLD
 
 _BIG_MATRIX = "big_matrix.csv"
+_SMALL_MATRIX = "small_matrix.csv"
 _ITEM_CATEGORIES = "item_categories.csv"
 _SOCIAL_NETWORK = "social_network.csv"
+
+
+def _resolve_matrix_path(kuairec_dir: Path, matrix_file: str | None = None) -> Path:
+    """Resolve a local KuaiRec matrix CSV under ``kuairec_dir`` or repo root."""
+    repo_root = Path(__file__).resolve().parent.parent.parent
+    candidates: list[Path] = []
+    if matrix_file:
+        p = Path(matrix_file)
+        if p.is_absolute():
+            candidates.extend([p, p / p.name])
+        else:
+            candidates.extend([
+                kuairec_dir / p,
+                repo_root / p,
+                repo_root / p.name / p.name,
+            ])
+    else:
+        candidates.extend([
+            kuairec_dir / _BIG_MATRIX,
+            kuairec_dir / _SMALL_MATRIX,
+            repo_root / _SMALL_MATRIX / _SMALL_MATRIX,
+            repo_root / _SMALL_MATRIX,
+        ])
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+    searched = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"Local interaction matrix not found (searched: {searched}). "
+        "Downloads are disabled."
+    )
 
 
 def _parse_categories(feat: str) -> list[int]:
@@ -34,19 +66,19 @@ def _first_category(feat: str) -> int:
     return _parse_categories(feat)[0]
 
 
-def load_kuairec_local(kuairec_dir: Path = KUAIREC_DIR) -> tuple[pd.DataFrame, pd.DataFrame]:
+def load_kuairec_local(
+    kuairec_dir: Path = KUAIREC_DIR,
+    matrix_file: str | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Load locally available KuaiRec CSVs and optional social network edges.
 
     Returns ``(interactions_df, follows_df)``. Raises FileNotFoundError if the
     local matrix CSV is not present (never triggers network downloads).
     """
-    matrix_path = kuairec_dir / _BIG_MATRIX
-    cat_path = kuairec_dir / _ITEM_CATEGORIES
-    if not matrix_path.exists():
-        raise FileNotFoundError(
-            f"Local interaction matrix not found at {matrix_path}. "
-            "Place local dataset artifacts under data/KuaiRec/data/ (downloads are disabled)."
-        )
+    matrix_path = _resolve_matrix_path(kuairec_dir, matrix_file=matrix_file)
+    cat_path = matrix_path.parent / _ITEM_CATEGORIES
+    if not cat_path.exists():
+        cat_path = kuairec_dir / _ITEM_CATEGORIES
 
     df = pd.read_csv(
         matrix_path,

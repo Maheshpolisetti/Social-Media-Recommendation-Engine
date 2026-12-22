@@ -31,7 +31,7 @@ flowchart LR
    - Min-max normalizes Stage-2 LightGBM relevance scores to `[0, 1]` over the Top-50 ranked candidates, then applies greedy Maximal Marginal Relevance (`λ = 0.65`):
 
 $$
-\text{MMR}(i) = \lambda \cdot \text{norm\_score}(i) - (1 - \lambda) \max_{j \in S} \cos(v_i, v_j)
+\text{MMR}(i) = \lambda \cdot \text{Score}_{\text{norm}}(i) - (1 - \lambda) \max_{j \in S} \cos(v_i, v_j)
 $$
 
    - Tracks **Pre-MMR vs. Post-MMR Intra-List Similarity (ILS)** and post-MMR ranking quality.

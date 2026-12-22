@@ -1,74 +1,83 @@
 # Social Media Recommendation Engine
 
-A clean, modular, three-stage **Social Media Recommendation Engine** evaluated end-to-end on real **KuaiRec (`small_matrix.csv`)** short-video engagement logs:
-
-1. **Stage 1 — Two-Tower Candidate Generation (`Top-200` via ANN)**
-   - Encodes users and items into a shared 64-dim L2-normalized embedding space using a PyTorch **Two-Tower** model trained with logQ-corrected in-batch sampled softmax and duplicate masking.
-   - Retrieves the **Top-200** unseen items per user via `ItemANNIndex` (FAISS `IndexFlatIP` auto-detected with exact NumPy cosine fallback).
-   - **No collaborative ALS / no separate collaborative channel** is used in the v2 pipeline.
-2. **Stage 2 — LightGBM Engagement Ranker**
-   - Trained strictly on temporal splits using real **exposed skips (`watch_ratio < 2.0`)** as negatives (`1:4` ratio, `750,000` training pairs, temporal validation early stopping).
-   - Scores all 200 candidates in a single batched call using Two-Tower cosine similarity, clipped train-only item/user engagement priors, popularity, activity, and duration bucket.
-3. **Stage 3 — MMR Diversity Re-Ranking (`Top-50 → Top-10`)**
-   - Min-max normalizes Stage-2 LightGBM scores to `[0, 1]`.
-   - Applies greedy Maximal Marginal Relevance (MMR) with `λ = 0.65`:
-     $$\text{MMR}(i) = \lambda \cdot \text{norm\_score}(i) - (1 - \lambda) \max_{j \in S} \cos(\mathbf{v}_i, \mathbf{v}_j)$$
-   - Measures **Pre-MMR vs. Post-MMR Intra-List Similarity (ILS)** and diversity lift.
+A modular, three-stage **Social Media Recommendation Engine** evaluated end-to-end on real **KuaiRec (`small_matrix.csv`)** short-video engagement logs (`4.49M` interactions, strict temporal split, zero leakage).
 
 ---
 
-## Architecture
+## Pipeline Overview
 
 ```mermaid
 flowchart LR
-    U["User Request"] --> UT["User Tower\n(64-dim L2-norm)"]
-    UT --> ANN["Stage 1: ItemANNIndex\n(Top-200, Seen Filtered)"]
-    ANN --> L["Stage 2: LightGBM Ranker\n(Batched Scoring + Train-Only Priors)"]
-    L --> N["Min-Max Normalize [0, 1]\n(Top-50 Pool)"]
-    N --> MMR["Stage 3: MMR Re-Ranker\n(lambda = 0.65)"]
-    MMR --> OUT["Final Top-10 Feed\n(with Pre/Post ILS)"]
+    U["User Request"] --> UT["User Tower<br/>(64-dim L2-norm)"]
+    UT --> ANN["Stage 1: ItemANNIndex<br/>(Top-200, Seen Filtered)"]
+    ANN --> L["Stage 2: LightGBM Ranker<br/>(Batched Scoring + Train-Only Priors)"]
+    L --> N["Min-Max Normalize [0, 1]<br/>(Top-50 Pool)"]
+    N --> MMR["Stage 3: MMR Re-Ranker<br/>(lambda = 0.65)"]
+    MMR --> OUT["Final Top-10 Feed<br/>(Pre/Post ILS Tracked)"]
 ```
 
-```text
-User Request
-   │
-   ▼
-[Stage 1] Two-Tower User Encoder → ItemANNIndex (seen filtered) ──► Top-200 Candidates
-   │
-   ▼
-[Stage 2] LightGBM Ranker (batched scoring on exposed-skip model) ──► Top-50 Ranked
-   │
-   ▼
-[Stage 3] MMR Diversity Re-Ranker (min-max norm, λ = 0.65)        ──► Final Top-10 Feed
-```
+### Stage-by-Stage Breakdown
+
+1. **Stage 1 — Two-Tower Candidate Generation (`Top-200` via ANN)**
+   - PyTorch **Two-Tower** encoder maps users and items into a shared 64-dim L2-normalized embedding space using logQ-corrected in-batch sampled softmax with duplicate masking.
+   - Retrieves the **Top-200** unseen items per user via `ItemANNIndex` (FAISS `IndexFlatIP` when installed, exact NumPy cosine fallback).
+   - **Candidate pool source:** Two-Tower only (no collaborative ALS channel).
+
+2. **Stage 2 — LightGBM Engagement Ranker**
+   - Trained strictly on the temporal `train` split using real **exposed skips (`watch_ratio < 2.0`)** as negatives (`1:4` ratio, `750,000` training pairs, early stopping on temporal `val`).
+   - Scores all 200 candidates in one batched call (`booster.predict`) using Two-Tower cosine similarity, clipped train-only item/user watch priors, log popularity, user activity, and duration bucket.
+
+3. **Stage 3 — MMR Diversity Re-Ranking (`Top-50 → Top-10`)**
+   - Min-max normalizes Stage-2 LightGBM relevance scores to `[0, 1]` over the Top-50 ranked candidates, then applies greedy Maximal Marginal Relevance (`λ = 0.65`):
+
+$$
+\text{MMR}(i) = \lambda \cdot \text{norm\_score}(i) - (1 - \lambda) \max_{j \in S} \cos(v_i, v_j)
+$$
+
+   - Tracks **Pre-MMR vs. Post-MMR Intra-List Similarity (ILS)** and post-MMR ranking quality.
 
 ---
 
 ## Measured Results (`KuaiRec small_matrix.csv`)
 
-All numbers below come directly from [eval/results/latest.json](eval/results/latest.json) (measured `2026-12-22`, Windows CPU, Python `3.10.20`, seed `42`, **zero fabricated numbers**). Full diagnostics live in [RESULTS.md](RESULTS.md).
+All numbers come directly from [eval/results/latest.json](eval/results/latest.json) (measured `2026-12-22`, Windows CPU, Python `3.10.20`, seed `42`). Full diagnostics are in [RESULTS.md](RESULTS.md).
 
-- **Dataset:** `4,494,578` interactions (`1,411` users, `3,327` items, density `0.9574`)
-- **Temporal Split (80/10/10):** `3,595,662` train / `449,458` val / `449,458` test (`2,909` indexed warm items, `405` cold items)
-- **Positive Rate (`watch_ratio >= 2.0`):** `0.0460` train / `0.0547` test
-- **Total Pipeline Wall-Clock:** `153.9 s` (Two-Tower `102.1 s`, LightGBM `11.8 s`)
+### Dataset & Split Summary
 
-| Metric | Two-Tower (Top-200) | LightGBM Ranker | LightGBM + MMR (`λ = 0.65`) | Popularity Baseline |
-| :--- | :---: | :---: | :---: | :---: |
-| **`Recall@10` / `Hit@10`** | `0.3096` / `0.4946` | — | — | `0.3496` / `0.6104` |
-| **`Recall@50` / `Hit@50`** | `0.5063` / `0.8018` | — | — | `0.5394` / `0.8312` |
-| **`Recall@100` / `Hit@100`** | **`0.6501`** / `0.8930` | — | — | `0.6460` / `0.8940` |
-| **`Recall@200` / `Hit@200`** | **`0.8186`** / `0.9558` | — | — | `0.8095` / `0.9598` |
-| **Ranking `ROC-AUC`** (`21,785` test pairs) | — | **`0.8669`** | — | — |
-| **Exposed-set `NDCG@10`** (`1,019` users) | `0.5117` | **`0.5688`** | — | `0.5437` |
-| **Full-pool `NDCG@10`** (`Top-200` pool) | `0.2840` | `0.4258` | **`0.4367`** | `0.3391` |
-| **Intra-List Similarity (ILS)** | — | `0.9310` (Pre-MMR) | **`0.9226` (-0.90%)** | — |
-| **End-to-End Latency** (`1,019` reqs, `k=10`) | — | — | **`p50 = 8.77 ms`**, **`p95 = 16.25 ms`**, `p99 = 17.25 ms` | — |
+| Property | Value |
+| :--- | :--- |
+| **Dataset** | KuaiRec `small_matrix.csv` |
+| **Total interactions** | `4,494,578` (`1,411` users, `3,327` items, density `0.9574`) |
+| **Temporal split (80/10/10)** | `3,595,662` train / `449,458` val / `449,458` test |
+| **Warm indexed items / Cold test items** | `2,909` / `405` |
+| **Positive rate (`watch_ratio >= 2.0`)** | `0.0460` train / `0.0547` test |
+| **Pipeline runtime (CPU)** | `153.9 s` total (Two-Tower `102.1 s`, LightGBM `11.8 s`) |
 
-### Key Takeaways
-- **Top-200 Retrieval:** Seen-filtered Two-Tower ANN recovers **`81.86%`** of users' future strong engagements at `Recall@200` (`Hit@200 = 95.58%`), outperforming popularity at both `@100` and `@200`.
-- **LightGBM Re-Ranking Lift:** Improves `NDCG@10` sharply over raw Two-Tower order — from `0.5117 → 0.5688` on exposed items and `0.2840 → 0.4258` on the full candidate pool, with **`ROC-AUC = 0.8669`**.
-- **MMR Diversity Lift:** Reduces pairwise ILS (`0.9310 → 0.9226`, **-0.90%**) while **increasing** full-pool `NDCG@10` (`0.4258 → 0.4367`).
+### Stage 1 — Candidate Generation (`Top-200`, Seen Items Filtered)
+
+| Cutoff `K` | Two-Tower `Recall@K` | Popularity `Recall@K` | Two-Tower `Hit@K` | Popularity `Hit@K` |
+| :---: | :---: | :---: | :---: | :---: |
+| **`10`** | `0.3096` | `0.3496` | `0.4946` | `0.6104` |
+| **`50`** | `0.5063` | `0.5394` | `0.8018` | `0.8312` |
+| **`100`** | **`0.6501`** | `0.6460` | `0.8930` | `0.8940` |
+| **`200`** | **`0.8186`** | `0.8095` | `0.9558` | `0.9598` |
+
+### Stage 2 — LightGBM Engagement Ranker (`750,000` Train Pairs, `best_iter = 16`)
+
+| Metric | LightGBM Ranker | Two-Tower Only | Popularity Baseline |
+| :--- | :---: | :---: | :---: |
+| **Validation `ROC-AUC`** | **`0.7705`** | — | — |
+| **Test `ROC-AUC`** (`21,785` exposed pairs) | **`0.8669`** | — | — |
+| **Exposed-set `NDCG@10`** (`1,019` users) | **`0.5688`** | `0.5117` | `0.5437` |
+| **Full-pool `NDCG@10`** (`Top-200` pool) | **`0.4258`** | `0.2840` | `0.3391` |
+
+### Stage 3 — MMR Diversity Re-Ranking & Serving Latency (`λ = 0.65`, `Top-50 → Top-10`)
+
+| Metric | Pre-MMR (LightGBM) | Post-MMR (`λ = 0.65`) | Change |
+| :--- | :---: | :---: | :---: |
+| **Full-pool `NDCG@10`** | `0.4258` | **`0.4367`** | **`+2.56%`** |
+| **Intra-List Similarity (ILS)** | `0.9310` | **`0.9226`** | **`-0.90%` redundancy** |
+| **Serving Latency (`1,019` reqs, `k = 10`)** | — | `p50 = 8.77 ms` / `p95 = 16.25 ms` / `p99 = 17.25 ms` | `mean = 10.46 ms` |
 
 ---
 
@@ -80,15 +89,15 @@ Social-Media-Recommendation-Engine/
 ├── .gitignore
 ├── pytest.ini
 ├── requirements.txt
-├── README.md                       # Architecture & measured results
-├── RESULTS.md                      # Detailed small_matrix.csv run diagnostics
+├── README.md                       # Pipeline, results & usage
+├── RESULTS.md                      # Detailed small_matrix.csv diagnostics
 ├── eval/
 │   └── results/
 │       ├── latest.json             # Latest measured metrics JSON
 │       └── metrics_2026-12-22.json # Dated snapshot
 ├── recsys/
 │   ├── __init__.py                 # OpenMP runtime safety guards
-│   ├── config.py                   # Central config (Top-200 pool, LightGBM, MMR)
+│   ├── config.py                   # Central config (Top-200, LightGBM, MMR)
 │   ├── artifacts.py                # Save/load pipeline artifacts
 │   ├── data/
 │   │   ├── loader.py               # Local KuaiRec CSV & PostgreSQL loader
@@ -125,13 +134,24 @@ Social-Media-Recommendation-Engine/
 
 ## Quickstart
 
-### 1. Run Tests
+### 1. Install Dependencies
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Run Verification Tests
 ```bash
 pytest -v
 ```
-Latest result: **`17 passed in 16.67s`** (Python `3.10.20`, `pytest-8.4.2`).
+Latest result: **`17 passed in 16.82s`** (Python `3.10.20`, `pytest-8.4.2`).
 
-### 2. Start the FastAPI Server
+### 3. Run Pipeline on Local Data
+Place `small_matrix.csv` (or `big_matrix.csv`) under `data/KuaiRec/data/` (or at the repo root) and run:
+```bash
+python -m recsys.scripts.run_pipeline --source kuairec
+```
+
+### 4. Start the FastAPI Server
 ```bash
 uvicorn recsys.serving.app:app --port 8000
 curl "http://127.0.0.1:8000/health"
